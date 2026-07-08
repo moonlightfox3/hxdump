@@ -1,0 +1,359 @@
+<!doctype html>
+<title>hxdump</title>
+<style>
+    * {
+        outline: none;
+        user-select: none;
+
+        scrollbar-color: darkgray black;
+    }
+    body, ::selection {
+        background-color: black;
+        color: lightgray;
+    }
+
+    button {
+        background-color: lightgray;
+        border-radius: 5px;
+    }
+    button:not([disabled]) {
+        cursor: pointer;
+    }
+    hr {
+        border-color: gray;
+    }
+
+    span#title {
+        cursor: pointer;
+    }
+    div.panel {
+        min-width: 816.16px;
+        height: 100%;
+        margin-right: 5px;
+
+        display: inline-block;
+        vertical-align: top;
+    }
+    div.tabPart {
+        display: inline-block;
+    }
+    div.tabChunk {
+        font-family: 'Courier New';
+
+        white-space: pre;
+    }
+    div.tabChunk::selection {
+        background-color: lightgray !important;
+        color: black !important;
+    }
+    div.tabid {
+        padding: 2px;
+
+        display: inline-block;
+        border: 1px solid darkgray;
+        cursor: pointer;
+        border-radius: 2px;
+    }
+</style>
+
+<span id="title" title="Hover over elements to see descriptions!
+
+There is no undo button - be careful!
+(Note: Opening and changing the size of very large files will cause some lag)">hxdump v1.0</span>
+<hr>
+
+<div id="workspace"></div>
+
+<script>
+    title.onclick = () => alert(`${title.innerText}\n${title.title}`)
+
+    let untitledCount = 0
+    let editedCount = 0
+    let hasMadePanel = false
+    let panels = {
+        left: newPanel("Left panel"),
+        right: newPanel("Right panel"),
+    }
+    function newPanel (name) {
+        let panel = document.createElement("div")
+        panel.className = "panel"
+        workspace.append(panel)
+        if (hasMadePanel) {
+            panel.style.borderLeft = "1px solid gray"
+            panel.style.paddingLeft = "5px"
+        } else hasMadePanel = true
+
+        let list = document.createElement("div")
+        list.className = "tablist"
+        panel.append(list)
+
+        let open = document.createElement("button")
+        open.className = "open"
+        list.append(open)
+        open.innerText = "Open file"
+        open.title = `Open a file.\n(${name})`
+        open.onclick = async function () {
+            let fileInp = document.createElement("input")
+            fileInp.type = "file"
+            fileInp.click()
+
+            let file = await new Promise(function (resolve) {
+                fileInp.onchange = () => resolve(fileInp.files[0])
+                fileInp.oncancel = () => resolve(null)
+            })
+            if (file == null) return
+
+            let arrBuf = await file.arrayBuffer()
+            let buf = new Uint8Array(arrBuf)
+
+            let tab = newTab(panel, file.name)
+            writeTab(tab, buf)
+        }
+
+        let create = document.createElement("button")
+        create.className = "create"
+        list.append(create)
+        create.innerText = "Create file"
+        create.title = `Create a file.\n(${name})`
+        create.onclick = function () {
+            untitledCount++
+
+            let tab = newTab(panel, `Untitled ${untitledCount}`)
+            writeTab(tab)
+        }
+
+        list.append(" | ")
+        return panel
+    }
+    function newTab (panel = null, name = "") {
+        let tab = document.createElement("div")
+        tab.className = "tab"
+        panel.append(tab)
+        let edited = false
+        let titleStr = "Click to toggle visibility.\nRight-click to download.\nMiddle-click to close.\nDouble-click to add a hex value to the end of the file.\n\nDouble-click a hex value to edit it.\nShift + double-click a hex value to delete it.\nCtrl + double-click a hex value to insert a hex value before it.\nAlt + double-click a hex value to insert a hex value after it."
+        
+        let id = document.createElement("div")
+        id.className = "tabid"
+        panel.querySelector("div.tablist").append(id)
+        id.innerText = name
+        id.title = titleStr
+        id.onmousedown = function (ev) {
+            if (ev.button == 0) {
+                if (tab.style.display == "none") {
+                    tab.style.display = "block"
+                    id.style.color = "lightgray"
+                } else {
+                    tab.style.display = "none"
+                    id.style.color = "darkgray"
+                }
+            } else if (ev.button == 1) {
+                if (edited) {
+                    if (!confirm("This file has unsaved changes!\nAre you sure you want to close it?")) return
+                }
+
+                tab.remove()
+                id.remove()
+                
+                if (edited) editedCount--
+                edited = false
+            }
+        }
+        id.oncontextmenu = function (ev) {
+            let buf = readTab(tab)
+
+            let a = document.createElement("a")
+            a.download = `${name}`
+            a.href = `data:application/octet-stream;base64,${buf.toBase64()}`
+
+            ev.preventDefault()
+            a.click()
+
+            if (edited) editedCount--
+            edited = false
+            id.innerText = name
+            id.title = titleStr
+        }
+        id.ondblclick = function () {
+            let buf = readTab(tab)
+            buf = u8ArrSplice(buf, buf.length, 0, 0x00)
+            writeTab(tab, buf)
+            
+            if (!edited) editedCount++
+            edited = true
+            id.innerText = `${name} *`
+            id.title = `${titleStr}\n\n(This file has been edited)`
+        }
+
+        for (let i = 0; i < 7; i++) {
+            let part = document.createElement("div")
+            part.className = "tabPart"
+            tab.append(part)
+
+            for (let j = 0; j < 3; j++) {
+                let chunk = document.createElement("div")
+                chunk.className = "tabChunk"
+                part.append(chunk)
+                if (i % 2 == 1 && j % 2 == 1) chunk.style.userSelect = "text"
+                if (j == 1 && i == 3) {
+                    chunk.ondblclick = function (ev) {
+                        let sel = getSelection()
+                        let oldNode = sel.anchorNode
+                        let oldStart = sel.anchorOffset
+                        let text = sel.anchorNode.textContent
+                        let nodeIdx = [...chunk.childNodes].findIndex(val => val == sel.anchorNode)
+                        let textPos = (sel.anchorOffset - Math.floor(sel.anchorOffset / 13)) / 3
+                        let bufPos = ((nodeIdx / 2) * 0x10) + textPos
+
+                        let val = text.substring(sel.anchorOffset, sel.focusOffset)
+                        let oldLen = val.length
+                        val = val.trim()
+                        let endPad = oldLen - val.length
+                        let range = sel.getRangeAt(0)
+
+                        if (val.length == 2 && !ev.metaKey) {
+                            let buf = ev.shiftKey || ev.ctrlKey || ev.altKey ? readTab(tab) : null
+
+                            if (ev.shiftKey) {
+                                buf = u8ArrSplice(buf, bufPos, 1)
+                                writeTab(tab, buf)
+                                
+                                if (!edited) editedCount++
+                                edited = true
+                                id.innerText = `${name} *`
+                                id.title = `${titleStr}\n\n(This file has been edited)`
+                            } else if (ev.ctrlKey) {
+                                buf = u8ArrSplice(buf, bufPos, 0, 0x00)
+                                writeTab(tab, buf)
+                                
+                                if (!edited) editedCount++
+                                edited = true
+                                id.innerText = `${name} *`
+                                id.title = `${titleStr}\n\n(This file has been edited)`
+                            } else if (ev.altKey) {
+                                buf = u8ArrSplice(buf, bufPos + 1, 0, 0x00)
+                                writeTab(tab, buf)
+                                
+                                if (!edited) editedCount++
+                                edited = true
+                                id.innerText = `${name} *`
+                                id.title = `${titleStr}\n\n(This file has been edited)`
+                            } else {
+                                let textPart = tab.querySelectorAll("div.tabPart")[5]
+                                let textChunk = textPart.querySelectorAll("div.tabChunk")[1]
+                                let textNode = textChunk.childNodes[nodeIdx]
+                                let textText = textNode.textContent
+
+                                let newVal = prompt("New value (hex):", val)
+                                if (newVal != null) {
+                                    if (newVal.length == 1 || newVal.length == 2) {
+                                        newVal = Number(`0x${newVal}`)
+                                        if (!isNaN(newVal) && newVal >= 0x00 && newVal <= 0xFF) {
+                                            let newValStr = newVal.toString(16).toUpperCase().padStart(2, "0")
+                                            
+                                            sel.anchorNode.textContent = text.substring(0, sel.anchorOffset) + newValStr + " ".repeat(endPad) + text.substring(sel.focusOffset)
+                                            textNode.textContent = textText.substring(0, textPos) + codeToText(newVal) + textText.substring(textPos + 1)
+                                            if (!edited) editedCount++
+                                            edited = true
+                                            id.innerText = `${name} *`
+                                            id.title = `${titleStr}\n\n(This file has been edited)`
+                                        } else alert("Invalid value.")
+                                    } else alert("Invalid value.")
+                                }
+                            }
+                        }
+                        
+                        sel.empty()
+                    }
+                }
+            }
+        }
+        return tab
+    }
+    function writeTab (tab = null, buf = new Uint8Array()) {
+        let arr = []
+        for (let i = 0; i < buf.length; i += 0x10) arr.push(buf.slice(i, i + 0x10))
+        let padLen = ((arr.length - 1) * 0x10).toString(16).length
+
+        let text = []
+        text.push([` -`, `${"-".repeat(padLen)}`, `- ---`, `--------------------------------------------------`, `--- ---`, `----------------`, `--- `])
+        text.push([`| `, `${" ".repeat(padLen)}`, ` |   `, `00 01 02 03  04 05 06 07  08 09 0A 0B  0C 0D 0E 0F`, `   |   `, `  Decoded text  `, `   |`])
+        text.push([` -`, `${"-".repeat(padLen)}`, `- ---`, `--------------------------------------------------`, `--- ---`, `----------------`, `--- `])
+        text.push([`| `, `${" ".repeat(padLen)}`, ` |   `, `                                                  `, `   |   `, `                `, `   |`])
+        for (let i = 0; i < arr.length; i++) {
+            let idxData = i * 0x10
+            idxData = idxData.toString(16).toUpperCase().padStart(padLen, "0")
+
+            let hexData = [...arr[i].slice(0x00, 0x04), null, ...arr[i].slice(0x04, 0x08), null, ...arr[i].slice(0x08, 0x0C), null, ...arr[i].slice(0x0C, 0x10)]
+            for (let j = hexData.length - 1; j >= 0; j--) {
+                if (hexData[j] == undefined) hexData.splice(j, 1)
+                else break
+            }
+            hexData = hexData.map(val => val == null ? "" : val.toString(16).toUpperCase().padStart(2, "0")).join(" ")
+
+            let txtData = [...arr[i]]
+            txtData = txtData.map(val => codeToText(val)).join("")
+
+            if ((i * 0x10) % 0x100 == 0 && i > 0)
+                text.push([`| `, `${" ".repeat(padLen)}`, ` |   `, `                                                  `, `   |   `, `                `, `   |`])
+            text.push([`| `, `${idxData}`, ` |   `, `${hexData}`, `   |   `, `${txtData}`, `   |`])
+        }
+        text.push([`| `, `${" ".repeat(padLen)}`, ` |   `, `                                                  `, `   |   `, `                `, `   |`])
+        text.push([` -`, `${"-".repeat(padLen)}`, `- ---`, `--------------------------------------------------`, `--- ---`, `----------------`, `--- `])
+        
+        let parts = [...tab.querySelectorAll("div.tabPart")].map(val => [...val.querySelectorAll("div.tabChunk")])
+        for (let i = 0; i < parts.length; i++) {
+            for (let j = 0; j < parts[i].length; j++) {
+                if (j == 0) parts[i][j].innerText = text.slice(0, 4).map(val => val[i]).join("\n")
+                else if (j == 1) parts[i][j].innerText = text.slice(4, text.length - 2).map(val => val[i]).join("\n")
+                else if (j == 2) parts[i][j].innerText = text.slice(text.length - 2, text.length).map(val => val[i]).join("\n")
+            }
+        }
+    }
+    function readTab (tab = null) {
+        let part = tab.querySelectorAll("div.tabPart")[3]
+        let chunk = part.querySelectorAll("div.tabChunk")[1]
+        let text = chunk.innerText.replaceAll("\n", " ").replaceAll(/  +/g, " ")
+        
+        let bytes = text.split(" ").map(val => parseInt(val, 16)).filter(val => !isNaN(val))
+        return new Uint8Array(bytes)
+    }
+
+    function codeToText (code = 0) {
+        let char = String.fromCharCode(code)
+        char = char.replaceAll(/[^ a-z0-9`\-=\[\]\\;',.\/~!@#\$%\^&\*()_\+{}\|:"<>\?]/gi, ".")
+        return char.substring(0, 1)
+    }
+    function u8ArrSplice (arr, start, deleteCount, ...items) {
+        arr = [...arr]
+        arr.splice(start, deleteCount, ...items)
+        return new Uint8Array(arr)
+    }
+
+    workspace.oncopy = function (ev) { // Allows copying text properly
+        let sel = getSelection()
+        
+        let el1 = sel.anchorNode.parentElement
+        let idx1 = [...el1.childNodes].findIndex(val => val == sel.anchorNode) / 2
+        let pos1 = (idx1 * (el1.childNodes[0].textContent.length + 1)) + sel.anchorOffset
+
+        let el2 = sel.focusNode.parentElement
+        let idx2 = 0, pos2 = 0
+        if (el1 == el2) {
+            idx2 = [...el2.childNodes].findIndex(val => val == sel.focusNode) / 2
+            pos2 = (idx2 * (el2.childNodes[0].textContent.length + 1)) + sel.focusOffset
+        }
+
+        let text = el1 == el2 ? el1.innerText.substring(pos1, pos2) : (sel.direction == "forward" ? el1.innerText.substring(pos1) : el1.innerText.substring(0, pos1))
+        ev.preventDefault()
+        ev.clipboardData.setData("text/plain", text)
+
+        if (el1 != el2) {
+            let range = sel.getRangeAt(0)
+            let node = sel.direction == "forward" ? el1.childNodes[el1.childNodes.length - 1] : el1.childNodes[0]
+            range[sel.direction == "forward" ? "setEnd" : "setStart"](node, sel.direction == "forward" ? node.textContent.length : 0)
+        }
+    }
+    onbeforeunload = function (ev) {
+        if (editedCount != 0) ev.preventDefault()
+    }
+</script>
